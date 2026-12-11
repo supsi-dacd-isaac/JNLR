@@ -55,6 +55,44 @@ class PrimalDualMLP(nn.Module):
         )(h)
 
 
+class VelocityMLP(nn.Module):
+    """Time-conditioned velocity field ``v(z, t)`` for the distilled flow."""
+
+    hidden_sizes: tuple[int, ...]
+    output_dim: int
+
+    @nn.compact
+    def __call__(self, z: jnp.ndarray, t: jnp.ndarray) -> jnp.ndarray:
+        h = jnp.concatenate([z, jnp.atleast_1d(t)])
+        for hidden_size in self.hidden_sizes:
+            h = nn.Dense(hidden_size)(h)
+            h = nn.silu(h)
+        return nn.Dense(
+            self.output_dim,
+            kernel_init=nn.initializers.zeros,
+            bias_init=nn.initializers.zeros,
+        )(h)
+
+
+class ConditionalVelocityMLP(nn.Module):
+    """Velocity field ``v(x, t, c)`` conditioned on a context ``c`` (the forecast)."""
+
+    hidden_sizes: tuple[int, ...]
+    output_dim: int
+
+    @nn.compact
+    def __call__(self, x: jnp.ndarray, t: jnp.ndarray, c: jnp.ndarray) -> jnp.ndarray:
+        h = jnp.concatenate([x, jnp.atleast_1d(t), c])
+        for hidden_size in self.hidden_sizes:
+            h = nn.Dense(hidden_size)(h)
+            h = nn.silu(h)
+        return nn.Dense(
+            self.output_dim,
+            kernel_init=nn.initializers.zeros,
+            bias_init=nn.initializers.zeros,
+        )(h)
+
+
 def _constraint_vector(
     g: Callable[[jnp.ndarray], jnp.ndarray],
     z: jnp.ndarray,
@@ -88,6 +126,33 @@ def compute_V(
         gram.shape[0], dtype=z.dtype
     )
     return -(jac_g.T @ jnp.linalg.solve(gram + regularizer, g_z))
+
+
+def tangent_project(
+    g: Callable[[jnp.ndarray], jnp.ndarray],
+    z: jnp.ndarray,
+    v: jnp.ndarray,
+    lambda_reg: float = 1e-6,
+) -> jnp.ndarray:
+    r"""Project ``v`` onto the tangent space of ``{g = 0}`` at ``z``.
+
+    Applies $P(z) = I - J_g(z)^T (J_g J_g^T + \lambda I)^{-1} J_g(z)$, which
+    removes the component of ``v`` normal to the manifold. Needs only ``g`` and
+    its Jacobian (no chart), so it works for arbitrary implicit constraints; for
+    a single scalar constraint it reduces to the rank-1 projection
+    $v - \hat n (\hat n^\top v)$ with $\hat n = \nabla g / ||\nabla g||$.
+    """
+    z = jnp.asarray(z)
+
+    def g_vec(x):
+        return jnp.atleast_1d(g(x))
+
+    jac_g = jax.jacfwd(g_vec)(z)
+    gram = jac_g @ jac_g.T
+    regularizer = jnp.asarray(lambda_reg, dtype=z.dtype) * jnp.eye(
+        gram.shape[0], dtype=z.dtype
+    )
+    return v - jac_g.T @ jnp.linalg.solve(gram + regularizer, jac_g @ v)
 
 
 def gradient_field(
@@ -706,6 +771,135 @@ class KKTProjector(Projector):
         self._kkt_kwargs = dict(damping=damping, lambda_reg=lambda_reg, matrix=matrix)
         return self.loss_history
 
+    def _loss_supervised(
+        self,
+        params: Params,
+        z0: jnp.ndarray,
+        y_true: jnp.ndarray,
+        n_proj_steps: int,
+        proj_eta: float,
+        proj_field: str,
+        lambda_reg: float,
+        consistency_weight: float,
+    ) -> jnp.ndarray:
+        def loss_one(z, y):
+            z_theta = self._apply_params(params, z)
+            p = project_to_manifold(
+                self.g,
+                z_theta,
+                n_steps=n_proj_steps,
+                eta=proj_eta,
+                field=proj_field,
+                lambda_reg=lambda_reg,
+            )
+            # Supervised post-projection loss: the coherent (projected) output
+            # should match the realization y*.
+            distance_loss = jnp.sum((p - y) ** 2)
+            # Consistency: keep the bare gated output coherent (on its own
+            # projection), so predict without a projection head is usable.
+            consistency_loss = jnp.sum((z_theta - jax.lax.stop_gradient(p)) ** 2)
+            return distance_loss + consistency_weight * consistency_loss
+
+        return jnp.mean(jax.vmap(loss_one)(z0, y_true))
+
+    def train_supervised(
+        self,
+        z0: jnp.ndarray,
+        y_true: jnp.ndarray,
+        n_steps: int = 400,
+        batch_size: int = 128,
+        learning_rate: float = 2e-3,
+        n_proj_steps: int = 8,
+        proj_eta: float = 1.0,
+        proj_field: str = "gauss_newton",
+        lambda_reg: float = 1e-6,
+        consistency_weight: float = 1.0,
+    ) -> jnp.ndarray:
+        r"""Train a supervised, coherence-preserving map on ``(z0, y_true)`` pairs.
+
+        Instead of the geometric (orthogonal) projection learned by :meth:`train`,
+        this minimizes the post-projection prediction loss
+
+        $$E_{(z_0, y^*)}\big[
+            ||\operatorname{proj}_g(z_\theta(z_0)) - y^*||^2
+            + w\,||z_\theta(z_0) - \operatorname{sg}(\operatorname{proj}_g(z_\theta(z_0)))||^2
+        \big],$$
+
+        where ``z_theta`` is the gated primal prediction and ``proj_g`` is the
+        differentiable SQP/Gauss-Newton projection head. The gate is retained, so
+        coherent forecasts remain fixed points. ``y_true`` are the realizations
+        (assumed to lie on ``{g = 0}``).
+        """
+        if n_steps <= 0:
+            raise ValueError("n_steps must be positive")
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
+        if proj_field not in {"gauss_newton", "gradient"}:
+            raise ValueError('proj_field must be either "gauss_newton" or "gradient"')
+        if n_proj_steps <= 0:
+            raise ValueError("n_proj_steps must be positive")
+        if lambda_reg < 0:
+            raise ValueError("lambda_reg must be non-negative")
+        if consistency_weight < 0:
+            raise ValueError("consistency_weight must be non-negative")
+
+        z_train = jnp.asarray(z0, dtype=jnp.float32)
+        y_train = jnp.asarray(y_true, dtype=jnp.float32)
+        if z_train.ndim == 1:
+            z_train = z_train[None, :]
+        if y_train.ndim == 1:
+            y_train = y_train[None, :]
+        if z_train.ndim != 2 or z_train.shape[1] != self.input_dim:
+            raise ValueError(
+                f"z0 must have shape (n_samples, {self.input_dim}) or ({self.input_dim},)"
+            )
+        if y_train.shape != z_train.shape:
+            raise ValueError("y_true must have the same shape as z0")
+
+        optimizer = optax.adam(learning_rate)
+        opt_state = optimizer.init(self.params)
+        n_samples = z_train.shape[0]
+
+        @jax.jit
+        def step(params, opt_state, key, z_samples, y_samples):
+            idx = jax.random.randint(key, (batch_size,), 0, n_samples)
+            z_batch = z_samples[idx]
+            y_batch = y_samples[idx]
+            loss, grads = jax.value_and_grad(
+                lambda p: self._loss_supervised(
+                    p,
+                    z_batch,
+                    y_batch,
+                    n_proj_steps=n_proj_steps,
+                    proj_eta=proj_eta,
+                    proj_field=proj_field,
+                    lambda_reg=lambda_reg,
+                    consistency_weight=consistency_weight,
+                )
+            )(params)
+            updates, opt_state = optimizer.update(grads, opt_state, params)
+            params = optax.apply_updates(params, updates)
+            return params, opt_state, loss
+
+        params = self.params
+        key = self.key
+        losses = []
+        for _ in range(n_steps):
+            key, subkey = jax.random.split(key)
+            params, opt_state, loss = step(params, opt_state, subkey, z_train, y_train)
+            losses.append(loss)
+
+        self.params = params
+        self.key = key
+        self.loss_history = jnp.stack(losses)
+        self._projection_kwargs = dict(
+            n_steps=n_proj_steps,
+            eta=proj_eta,
+            field=proj_field,
+            lambda_reg=lambda_reg,
+        )
+        return self.loss_history
+
     def predict_primal_dual(self, z: jnp.ndarray) -> tuple[jnp.ndarray, jnp.ndarray]:
         """Return ``(z_theta, lambda_theta)`` for one point or a batch."""
         z = jnp.asarray(z, dtype=jnp.float32)
@@ -739,6 +933,414 @@ class KKTProjector(Projector):
                 primal
             )
         return primal
+
+
+class FlowProjector:
+    r"""Option B: represent a projection map as a distilled rectified flow.
+
+    Given paired data ``(z0, x1)`` where ``x1`` is the target of some (expensive)
+    projection map applied to ``z0``, this learns a time-conditioned velocity
+    field ``v_theta(z, t)`` such that integrating
+
+    $$\dot z = v_\theta(z, t), \qquad z(0) = z_0$$
+
+    from ``t = 0`` to ``t = 1`` reproduces ``x1``. Training uses the rectified-flow
+    / flow-matching objective on straight-line interpolants:
+
+    $$E_{(z_0, x_1),\,t\sim U(0,1)}\big[
+        \|v_\theta((1-t) z_0 + t x_1,\; t) - (x_1 - z_0)\|^2 \big].$$
+
+    Inference is a solver-free ODE integration with a handful of cheap network
+    evaluations (no Jacobian of ``g`` and no linear solve). The learned field is
+    an explicit vector field, so the map can be visualised as a genuine flow.
+    """
+
+    def __init__(
+        self,
+        g: Callable[[jnp.ndarray], jnp.ndarray],
+        hidden_sizes: Sequence[int] = (64, 64),
+        key: int | jnp.ndarray = 0,
+    ):
+        self.g = g
+        self.hidden_sizes = tuple(int(size) for size in hidden_sizes)
+        if any(size <= 0 for size in self.hidden_sizes):
+            raise ValueError("hidden_sizes must contain positive integers")
+
+        input_shape, _ = infer_io_shapes(g)
+        self.input_dim = int(input_shape[0])
+
+        key = self._as_prng_key(key)
+        self.key, init_key = jax.random.split(key)
+        self.model = VelocityMLP(
+            hidden_sizes=self.hidden_sizes,
+            output_dim=self.input_dim,
+        )
+        dummy_z = jnp.zeros((self.input_dim,), dtype=jnp.float32)
+        dummy_t = jnp.zeros((), dtype=jnp.float32)
+        self.params = self.model.init(init_key, dummy_z, dummy_t)["params"]
+        self.loss_history = jnp.array([], dtype=jnp.float32)
+        self.n_integration_steps = 16
+
+    @staticmethod
+    def _as_prng_key(key: int | jnp.ndarray) -> jnp.ndarray:
+        if isinstance(key, (int, np.integer)):
+            return jax.random.PRNGKey(int(key))
+        return jnp.asarray(key)
+
+    def _velocity_one(self, params: Params, z: jnp.ndarray, t: jnp.ndarray) -> jnp.ndarray:
+        return self.model.apply({"params": params}, z, t)
+
+    def _loss(self, params: Params, z0: jnp.ndarray, x1: jnp.ndarray, t: jnp.ndarray) -> jnp.ndarray:
+        def loss_one(z, x, ti):
+            z_t = (1.0 - ti) * z + ti * x
+            target = x - z
+            pred = self._velocity_one(params, z_t, ti)
+            return jnp.sum((pred - target) ** 2)
+
+        return jnp.mean(jax.vmap(loss_one)(z0, x1, t))
+
+    def distill(
+        self,
+        z0: jnp.ndarray,
+        x1: jnp.ndarray,
+        n_steps: int = 1500,
+        batch_size: int = 256,
+        learning_rate: float = 2e-3,
+        n_integration_steps: int = 16,
+    ) -> jnp.ndarray:
+        """Fit the velocity field to reproduce the map ``z0 -> x1`` (flow matching)."""
+        if n_steps <= 0:
+            raise ValueError("n_steps must be positive")
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
+        if n_integration_steps <= 0:
+            raise ValueError("n_integration_steps must be positive")
+
+        z_train = jnp.asarray(z0, dtype=jnp.float32)
+        x_train = jnp.asarray(x1, dtype=jnp.float32)
+        if z_train.ndim == 1:
+            z_train = z_train[None, :]
+        if x_train.ndim == 1:
+            x_train = x_train[None, :]
+        if z_train.shape != x_train.shape:
+            raise ValueError("z0 and x1 must have the same shape")
+        if z_train.shape[1] != self.input_dim:
+            raise ValueError(
+                f"z0 must have shape (n_samples, {self.input_dim}) or ({self.input_dim},)"
+            )
+
+        self.n_integration_steps = int(n_integration_steps)
+        optimizer = optax.adam(learning_rate)
+        opt_state = optimizer.init(self.params)
+        n_samples = z_train.shape[0]
+
+        @jax.jit
+        def step(params, opt_state, key, z_samples, x_samples):
+            idx_key, t_key = jax.random.split(key)
+            idx = jax.random.randint(idx_key, (batch_size,), 0, n_samples)
+            z_batch = z_samples[idx]
+            x_batch = x_samples[idx]
+            t_batch = jax.random.uniform(t_key, (batch_size,))
+            loss, grads = jax.value_and_grad(
+                lambda p: self._loss(p, z_batch, x_batch, t_batch)
+            )(params)
+            updates, opt_state = optimizer.update(grads, opt_state, params)
+            params = optax.apply_updates(params, updates)
+            return params, opt_state, loss
+
+        params = self.params
+        key = self.key
+        losses = []
+        for _ in range(n_steps):
+            key, subkey = jax.random.split(key)
+            params, opt_state, loss = step(params, opt_state, subkey, z_train, x_train)
+            losses.append(loss)
+
+        self.params = params
+        self.key = key
+        self.loss_history = jnp.stack(losses)
+        return self.loss_history
+
+    def velocity(self, z: jnp.ndarray, t: float | jnp.ndarray) -> jnp.ndarray:
+        """Evaluate the learned velocity field ``v(z, t)`` (single point or batch)."""
+        z = jnp.asarray(z, dtype=jnp.float32)
+        t = jnp.asarray(t, dtype=jnp.float32)
+        if z.ndim == 1:
+            return self._velocity_one(self.params, z, jnp.reshape(t, ()))
+        t_batch = jnp.broadcast_to(t, (z.shape[0],))
+        return jax.vmap(lambda zi, ti: self._velocity_one(self.params, zi, ti))(
+            z, t_batch
+        )
+
+    def trajectory(
+        self, z: jnp.ndarray, n_steps: int | None = None
+    ) -> jnp.ndarray:
+        """Return the full Euler integration path, shape ``(n_steps + 1, ..., dim)``."""
+        n = self.n_integration_steps if n_steps is None else int(n_steps)
+        z = jnp.asarray(z, dtype=jnp.float32)
+        single = z.ndim == 1
+        if single:
+            z = z[None, :]
+        dt = 1.0 / n
+        states = [z]
+        cur = z
+        for i in range(n):
+            t = jnp.float32(i * dt)
+            cur = cur + dt * self.velocity(cur, t)
+            states.append(cur)
+        path = jnp.stack(states, axis=0)
+        return path[:, 0, :] if single else path
+
+    def predict(
+        self, z: jnp.ndarray, n_steps: int | None = None, project: bool = False
+    ) -> jnp.ndarray:
+        """Integrate the flow from ``z`` (t=0) to t=1; optionally clean up onto ``g=0``."""
+        path = self.trajectory(z, n_steps=n_steps)
+        out = path[-1]
+        if project:
+            if out.ndim == 1:
+                return project_to_manifold(self.g, out)
+            return jax.vmap(lambda zi: project_to_manifold(self.g, zi))(out)
+        return out
+
+
+class RiemannianFlowProjector:
+    r"""Generative model of ``p(y* | z0)`` supported on an implicit manifold.
+
+    A conditional, tangent-constrained (Riemannian) flow-matching model. It
+    learns a forecast-conditioned velocity field ``v_theta(x, t, z0)`` whose flow
+    transports an on-manifold base distribution to the conditional realization
+    distribution, using only the constraint ``g`` and its Jacobian (no chart, so
+    it works for arbitrary implicit manifolds ``{g = 0}``).
+
+    Geometry (staying on ``{g = 0}``) is supplied analytically by ``g``: the
+    learned velocity is projected onto the tangent space and combined with a
+    Gauss-Newton normal feedback ``V_g`` that corrects drift off the manifold, so
+    trajectories remain coherent by construction. Only the *distribution along*
+    the manifold is learned from data.
+
+    Training (conditional Riemannian flow matching), per triple ``(x0, y*, z0)``
+    with base sample ``x0`` on ``M`` and realization ``y*`` on ``M``:
+
+    - path point ``gamma = proj_g((1 - t) x0 + t y*)`` (interpolant projected to ``M``),
+    - tangent target ``u = P(gamma) (y* - x0)``,
+    - loss ``|| P(gamma) v_theta(gamma, t, z0) - u ||^2``.
+
+    Sampling draws ``x0`` from the (fixed) on-manifold base, then integrates
+
+    $$\dot x = P(x)\,v_\theta(x, t, z0) + \gamma\, V_g(x)$$
+
+    from ``t = 0`` to ``1``; different base draws give different coherent samples
+    of ``p(y* | z0)``.
+    """
+
+    def __init__(
+        self,
+        g: Callable[[jnp.ndarray], jnp.ndarray],
+        hidden_sizes: Sequence[int] = (64, 64),
+        key: int | jnp.ndarray = 0,
+        lambda_reg: float = 1e-6,
+    ):
+        self.g = g
+        self.hidden_sizes = tuple(int(size) for size in hidden_sizes)
+        if any(size <= 0 for size in self.hidden_sizes):
+            raise ValueError("hidden_sizes must contain positive integers")
+        if lambda_reg < 0:
+            raise ValueError("lambda_reg must be non-negative")
+
+        input_shape, _ = infer_io_shapes(g)
+        self.input_dim = int(input_shape[0])
+        self.lambda_reg = float(lambda_reg)
+
+        key = self._as_prng_key(key)
+        self.key, init_key = jax.random.split(key)
+        self.model = ConditionalVelocityMLP(
+            hidden_sizes=self.hidden_sizes,
+            output_dim=self.input_dim,
+        )
+        dummy = jnp.zeros((self.input_dim,), dtype=jnp.float32)
+        self.params = self.model.init(
+            init_key, dummy, jnp.zeros((), dtype=jnp.float32), dummy
+        )["params"]
+        self.loss_history = jnp.array([], dtype=jnp.float32)
+        self.n_integration_steps = 16
+        self.feedback = 1.0
+        # Forecast-centered base spread on M (set during fit).
+        self.base_sigma = 1.0
+
+    @staticmethod
+    def _as_prng_key(key: int | jnp.ndarray) -> jnp.ndarray:
+        if isinstance(key, (int, np.integer)):
+            return jax.random.PRNGKey(int(key))
+        return jnp.asarray(key)
+
+    def _velocity_one(
+        self, params: Params, x: jnp.ndarray, t: jnp.ndarray, c: jnp.ndarray
+    ) -> jnp.ndarray:
+        return self.model.apply({"params": params}, x, t, c)
+
+    def _project_batch(self, x: jnp.ndarray) -> jnp.ndarray:
+        return jax.vmap(
+            lambda xi: project_to_manifold(self.g, xi, lambda_reg=self.lambda_reg)
+        )(x)
+
+    def fit(
+        self,
+        z0: jnp.ndarray,
+        y_true: jnp.ndarray,
+        n_steps: int = 2000,
+        batch_size: int = 256,
+        learning_rate: float = 2e-3,
+        base_sigma: float | None = None,
+        n_integration_steps: int = 16,
+        feedback: float = 1.0,
+    ) -> jnp.ndarray:
+        """Fit the conditional Riemannian flow to paired data ``(z0, y_true)``.
+
+        ``y_true`` are realizations assumed to lie on ``{g = 0}``; ``z0`` are the
+        matched forecasts used as conditioning context.
+        """
+        if n_steps <= 0:
+            raise ValueError("n_steps must be positive")
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
+        if n_integration_steps <= 0:
+            raise ValueError("n_integration_steps must be positive")
+        if feedback < 0:
+            raise ValueError("feedback must be non-negative")
+
+        z_train = jnp.asarray(z0, dtype=jnp.float32)
+        y_train = jnp.asarray(y_true, dtype=jnp.float32)
+        if z_train.ndim == 1:
+            z_train = z_train[None, :]
+        if y_train.ndim == 1:
+            y_train = y_train[None, :]
+        if z_train.shape != y_train.shape:
+            raise ValueError("z0 and y_true must have the same shape")
+        if z_train.shape[1] != self.input_dim:
+            raise ValueError(
+                f"z0 must have shape (n_samples, {self.input_dim}) or ({self.input_dim},)"
+            )
+
+        # Forecast-centered on-manifold base: x0 = proj_g(z0 + base_sigma * eps).
+        # base_sigma defaults to the ambient noise scale (RMS distance of the
+        # forecasts to M), so the base carries roughly the posterior entropy.
+        if base_sigma is None:
+            sub = z_train[: min(512, z_train.shape[0])]
+            proj = self._project_batch(sub)
+            self.base_sigma = float(
+                max(jnp.sqrt(jnp.mean(jnp.sum((sub - proj) ** 2, axis=1))), 1e-3)
+            )
+        else:
+            self.base_sigma = float(base_sigma)
+        self.n_integration_steps = int(n_integration_steps)
+        self.feedback = float(feedback)
+
+        g = self.g
+        lam = self.lambda_reg
+        base_sigma = self.base_sigma
+        n_samples = z_train.shape[0]
+
+        def loss_fn(params, z_b, y_b, x0_b, t_b):
+            def loss_one(z, y, x0, t):
+                gamma = project_to_manifold(
+                    g, (1.0 - t) * x0 + t * y, lambda_reg=lam
+                )
+                u = tangent_project(g, gamma, y - x0, lam)
+                pred = self._velocity_one(params, gamma, t, z)
+                pred_t = tangent_project(g, gamma, pred, lam)
+                return jnp.sum((pred_t - u) ** 2)
+
+            return jnp.mean(jax.vmap(loss_one)(z_b, y_b, x0_b, t_b))
+
+        optimizer = optax.adam(learning_rate)
+        opt_state = optimizer.init(self.params)
+
+        @jax.jit
+        def step(params, opt_state, key, z_samples, y_samples):
+            idx_key, base_key, t_key = jax.random.split(key, 3)
+            idx = jax.random.randint(idx_key, (batch_size,), 0, n_samples)
+            z_b = z_samples[idx]
+            y_b = y_samples[idx]
+            ambient = z_b + base_sigma * jax.random.normal(
+                base_key, (batch_size, self.input_dim)
+            )
+            x0_b = self._project_batch(ambient)
+            t_b = jax.random.uniform(t_key, (batch_size,))
+            loss, grads = jax.value_and_grad(loss_fn)(params, z_b, y_b, x0_b, t_b)
+            updates, opt_state = optimizer.update(grads, opt_state, params)
+            params = optax.apply_updates(params, updates)
+            return params, opt_state, loss
+
+        params = self.params
+        key = self.key
+        losses = []
+        for _ in range(n_steps):
+            key, subkey = jax.random.split(key)
+            params, opt_state, loss = step(params, opt_state, subkey, z_train, y_train)
+            losses.append(loss)
+
+        self.params = params
+        self.key = key
+        self.loss_history = jnp.stack(losses)
+        return self.loss_history
+
+    def sample(
+        self,
+        z0: jnp.ndarray,
+        n_samples: int = 64,
+        key: int | jnp.ndarray | None = None,
+        n_steps: int | None = None,
+        feedback: float | None = None,
+        project: bool = True,
+    ) -> jnp.ndarray:
+        """Draw coherent samples of ``p(y* | z0)``; returns shape ``(n_forecasts, n_samples, dim)``."""
+        z = jnp.asarray(z0, dtype=jnp.float32)
+        single = z.ndim == 1
+        if single:
+            z = z[None, :]
+        n_forecasts = z.shape[0]
+        n = self.n_integration_steps if n_steps is None else int(n_steps)
+        fb = self.feedback if feedback is None else float(feedback)
+        if key is None:
+            self.key, subkey = jax.random.split(self.key)
+        else:
+            subkey = self._as_prng_key(key)
+
+        conds = jnp.repeat(z, n_samples, axis=0)
+        n_particles = conds.shape[0]
+        ambient = conds + self.base_sigma * jax.random.normal(
+            subkey, (n_particles, self.input_dim)
+        )
+        x = self._project_batch(ambient)
+
+        g = self.g
+        lam = self.lambda_reg
+        params = self.params
+        dt = 1.0 / n
+
+        def field(xi, ti, ci):
+            raw = self._velocity_one(params, xi, ti, ci)
+            return tangent_project(g, xi, raw, lam) + fb * compute_V(g, xi, lam)
+
+        @jax.jit
+        def euler_step(x_cur, t):
+            return x_cur + dt * jax.vmap(lambda xi, ci: field(xi, t, ci))(x_cur, conds)
+
+        for i in range(n):
+            x = euler_step(x, jnp.float32(i * dt))
+
+        if project:
+            x = self._project_batch(x)
+        x = x.reshape(n_forecasts, n_samples, self.input_dim)
+        return x[0] if single else x
+
+    def conditional_mean(
+        self, z0: jnp.ndarray, n_samples: int = 256, **kwargs: Any
+    ) -> jnp.ndarray:
+        """Monte-Carlo estimate of ``E[y* | z0]`` by averaging samples."""
+        samples = self.sample(z0, n_samples=n_samples, **kwargs)
+        return jnp.mean(samples, axis=-2)
 
 
 def _demo_parabola(show: bool = True) -> go.Figure:
